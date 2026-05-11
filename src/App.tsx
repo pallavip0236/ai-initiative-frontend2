@@ -26,7 +26,9 @@ type ApiResponse = {
 };
 
 const PAGE_SIZE = 10;
-const apiBase = (import.meta.env.VITE_API_BASE_URL ?? "/api").replace(/\/$/, "");
+const apiBase = (
+  import.meta.env.VITE_API_BASE_URL ?? "https://api.ai-coe.net/api"
+).replace(/\/$/, "");
 
 function formatName(value: string) {
   return value
