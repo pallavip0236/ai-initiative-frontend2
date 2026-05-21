@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -6,7 +6,6 @@ import {
   FileText,
   Mail,
   Search,
-  Sparkles,
 } from "lucide-react";
 import "./App.css";
 
@@ -40,14 +39,52 @@ function formatName(value: string) {
 
 export default function App() {
   const [searchValue, setSearchValue] = useState("");
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [history, setHistory] = useState<(string | null)[]>([]);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageCursors, setPageCursors] = useState<(string | null)[]>([null]);
+  const [pageJumpValue, setPageJumpValue] = useState("1");
   const [items, setItems] = useState<Submission[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const skipNextFetchRef = useRef(false);
+
+  const currentCursor = pageCursors[currentPage - 1] ?? null;
+  const canGoBack = currentPage > 1;
+
+  async function fetchPage(
+    cursor: string | null,
+    signal?: AbortSignal
+  ): Promise<ApiResponse> {
+    const params = new URLSearchParams();
+    params.set("limit", String(PAGE_SIZE));
+
+    const query = searchValue.trim();
+    if (query) {
+      params.set("search", query.toLowerCase());
+    }
+
+    if (cursor) {
+      params.set("cursor", cursor);
+    }
+
+    const response = await fetch(
+      `${apiBase}/submissions?${params.toString()}`,
+      { signal }
+    );
+
+    if (!response.ok) {
+      throw new Error(`Request failed with status ${response.status}`);
+    }
+
+    return (await response.json()) as ApiResponse;
+  }
 
   useEffect(() => {
+    if (skipNextFetchRef.current) {
+      skipNextFetchRef.current = false;
+      return;
+    }
+
     const controller = new AbortController();
 
     async function loadData() {
@@ -55,30 +92,14 @@ export default function App() {
       setError(null);
 
       try {
-        const params = new URLSearchParams();
-        params.set("limit", String(PAGE_SIZE));
-
-        const query = searchValue.trim();
-        if (query) {
-          params.set("search", query.toLowerCase());
-        }
-
-        if (cursor) {
-          params.set("cursor", cursor);
-        }
-
-        const response = await fetch(
-          `${apiBase}/submissions?${params.toString()}`,
-          { signal: controller.signal }
-        );
-
-        if (!response.ok) {
-          throw new Error(`Request failed with status ${response.status}`);
-        }
-
-        const data = (await response.json()) as ApiResponse;
+        const data = await fetchPage(currentCursor, controller.signal);
         setItems(data.items ?? []);
         setNextCursor(data.next_cursor ?? null);
+        setPageCursors((previous) => {
+          const next = [...previous];
+          next[currentPage] = data.next_cursor ?? null;
+          return next;
+        });
       } catch (err) {
         if (!controller.signal.aborted) {
           setError(err instanceof Error ? err.message : "Unable to load data.");
@@ -95,32 +116,88 @@ export default function App() {
     void loadData();
 
     return () => controller.abort();
-  }, [cursor, searchValue]);
-
-  const pageNumber = history.length + 1;
-  const canGoBack = history.length > 0;
+  }, [currentCursor, currentPage, searchValue]);
 
   function handleSearchChange(value: string) {
     setSearchValue(value);
-    setCursor(null);
-    setHistory([]);
+    setCurrentPage(1);
+    setPageCursors([null]);
+    setPageJumpValue("1");
+  }
+
+  async function jumpToPage(targetPage: number) {
+    if (targetPage < 1 || Number.isNaN(targetPage)) {
+      return;
+    }
+
+    setError(null);
+    setLoading(true);
+
+    try {
+      if (targetPage <= pageCursors.length) {
+        skipNextFetchRef.current = true;
+        setCurrentPage(targetPage);
+        setPageJumpValue(String(targetPage));
+        return;
+      }
+
+      const resolvedCursors: (string | null)[] = [...pageCursors];
+      let workingCursor = resolvedCursors[resolvedCursors.length - 1] ?? null;
+      let latestPageData: ApiResponse | null = null;
+
+      for (let page = resolvedCursors.length; page <= targetPage; page += 1) {
+        latestPageData = await fetchPage(workingCursor);
+
+        if (page < targetPage) {
+          workingCursor = latestPageData.next_cursor ?? null;
+          resolvedCursors[page] = workingCursor;
+
+          if (!workingCursor) {
+            break;
+          }
+        }
+      }
+
+      if (!latestPageData) {
+        return;
+      }
+
+      skipNextFetchRef.current = true;
+      resolvedCursors[targetPage] = latestPageData.next_cursor ?? null;
+      setPageCursors(resolvedCursors);
+      setItems(latestPageData.items ?? []);
+      setNextCursor(latestPageData.next_cursor ?? null);
+      setCurrentPage(targetPage);
+      setPageJumpValue(String(targetPage));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to load data.");
+      setItems([]);
+      setNextCursor(null);
+    } finally {
+      setLoading(false);
+    }
   }
 
   function handleNext() {
     if (!nextCursor) {
       return;
     }
-    setHistory((previous) => [...previous, cursor]);
-    setCursor(nextCursor);
+    setCurrentPage((previous) => previous + 1);
+    setPageJumpValue(String(currentPage + 1));
   }
 
   function handlePrev() {
     if (!canGoBack) {
       return;
     }
-    const previousCursor = history[history.length - 1] ?? null;
-    setHistory((previous) => previous.slice(0, -1));
-    setCursor(previousCursor);
+    setCurrentPage((previous) => previous - 1);
+    setPageJumpValue(String(currentPage - 1));
+  }
+
+  function handlePageJumpSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const targetPage = Number.parseInt(pageJumpValue, 10);
+    void jumpToPage(targetPage);
   }
 
   return (
@@ -131,13 +208,9 @@ export default function App() {
 
       <main className="app-wrap">
         <header className="hero">
-          <div className="eyebrow">
-            <Sparkles size={16} />
-           AI Initiative submissions
-          </div>
 
           <div className="hero-copy">
-            <h1>Browse form submissions</h1>
+            <h1>AI-COE submissions</h1>
             <p>
               Search by name, move through the backend pages, and scan the
               details.
@@ -145,17 +218,26 @@ export default function App() {
           </div>
 
           <div className="hero-metrics">
-            <div className="metric-card">
-              <span>API</span>
-              <strong>GET /api/submissions</strong>
-            </div>
+            <form className="metric-card jump-card" onSubmit={handlePageJumpSubmit}>
+              <span>Jump to page</span>
+              <div className="jump-form">
+                <input
+                  type="number"
+                  min={1}
+                  value={pageJumpValue}
+                  onChange={(event) => setPageJumpValue(event.target.value)}
+                  aria-label="Page number"
+                />
+                <button type="submit">Go</button>
+              </div>
+            </form>
             <div className="metric-card">
               <span>Page size</span>
               <strong>{PAGE_SIZE} rows</strong>
             </div>
             <div className="metric-card">
               <span>Page</span>
-              <strong>{pageNumber}</strong>
+              <strong>{currentPage}</strong>
             </div>
           </div>
         </header>
@@ -173,7 +255,7 @@ export default function App() {
             </div>
 
             <div className="toolbar-meta">
-              <span>Showing page {pageNumber}</span>
+              <span>Showing page {currentPage}</span>
               <span>{items.length} result{items.length === 1 ? "" : "s"}</span>
               {searchValue.trim() ? <span>Filtering for "{searchValue.trim()}"</span> : null}
             </div>
@@ -265,7 +347,7 @@ export default function App() {
 
           <div className="footer-bar">
             <div className="footer-copy">
-              <strong>Page {pageNumber}</strong>
+              <strong>Page {currentPage}</strong>
               <span>{nextCursor ? "More pages available" : "End of results"}</span>
             </div>
 
